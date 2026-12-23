@@ -1,0 +1,902 @@
+#!/usr/bin/env python3
+import os, uuid, logging, base64, threading, random, string, io, json, traceback, re
+from datetime import datetime
+
+import psycopg
+from flask import Flask, request, jsonify, send_file
+from flask_cors import CORS
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.exceptions import HTTPException
+
+from google.oauth2 import id_token
+from google.auth.transport import requests as google_requests
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.enums import TA_LEFT
+from reportlab.lib.units import mm
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
+from reportlab.lib.colors import HexColor
+
+from data import (
+    W, BEST, MAX, P, SCHOLARSHIPS, PAYMENT_PLANS, CHATBOT_QA,
+    get_subject_requirements,
+)
+from db import connect, init_db
+from auth import (
+    current_user, public_user, login_required, admin_required,
+    hash_password, create_session, destroy_session, bearer_token,
+)
+from services.payments import PaymentService, normalize_phone, validate_provider
+from services.reports import generate_and_send_reports
+from services.invoices import generate_invoice_pdf
+
+# Import the Centralized Notification Engine
+from services.notifications import (
+    send_msg_invoice_generated,
+    send_msg_payment_reminder,
+    send_msg_payment_failed,
+    send_msg_payment_successful,
+    send_msg_report_processing,
+    send_msg_report_ready
+)
+
+app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+app.config["JSON_SORT_KEYS"] = False
+
+FRONTEND_ORIGINS = [o.strip() for o in os.getenv("FRONTEND_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
+CORS(app, resources={r"/api/*": {"origins": FRONTEND_ORIGINS}}, allow_headers=["Content-Type", "Authorization"], methods=["GET", "POST", "DELETE", "OPTIONS"])
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+init_db()
+payments = PaymentService()
+
+# ==========================================
+# HELPERS
+# ==========================================
+
+def ensure_admin():
+    """Ensures the admin user exists. Uses Google-only auth (no password)."""
+    email = os.getenv("ADMIN_EMAIL", "").strip().lower()
+    if not email: 
+        logger.warning("ADMIN_EMAIL environment variable is not set.")
+        return
+        
+    with connect() as conn:
+        row = conn.execute("SELECT id FROM users WHERE email=%s", (email,)).fetchone()
+        if row:
+            # Upgrade existing user to admin
+            conn.execute("UPDATE users SET role='admin', active=1 WHERE id=%s", (row["id"],))
+        else:
+            # Create placeholder admin account. They will log in via Google.
+            conn.execute(
+                """INSERT INTO users(name,email,phone,password_hash,referral_code,role,active) 
+                   VALUES(%s,%s,%s,%s,%s,'admin',1)""",
+                ("Nexora Admin", email, "", "GOOGLE_AUTH_ONLY", "ADMIN"),
+            )
+ensure_admin()
+
+def add_credit(user_id, amount=1):
+    with connect() as conn:
+        conn.execute("UPDATE users SET credits = credits + %s WHERE id = %s", (amount, user_id))
+
+# ==========================================
+# CALCULATION LOGIC
+# ==========================================
+
+def process_calculation(u, subjects, grades):
+    vals = [W[str(v).strip().upper()] for v in grades.values() if str(v).strip().upper() in W]
+    vals = sorted(vals, reverse=True)[:7]
+    if len(vals) < 7: raise ValueError("Enter at least 7 valid grades.")
+
+    cp = (sum(vals) / BEST) * MAX
+    out = []
+    for course in P:
+        diff = cp - course["c"]
+        if diff >= 0: match_type = "qualified"
+        elif diff >= -2: match_type = "close"
+        else: match_type = "not_qualified"
+        out.append({**course, "difference": round(diff, 3), "match": match_type})
+
+    ref_code = "EP-2026-" + ''.join(random.choices(string.digits, k=6))
+
+    with connect() as conn:
+        history_row = conn.execute(
+            "INSERT INTO calculation_history (user_id, reference, cluster_points) VALUES (%s, %s, %s) RETURNING id",
+            (u["id"], ref_code, round(cp, 3))
+        ).fetchone()
+        history_id = history_row["id"]
+
+        for i in range(7):
+            subj = subjects.get(str(i), f"Subject {i+1}")
+            grade = grades.get(str(i), "-")
+            conn.execute("INSERT INTO calculation_subjects (history_id, subject, grade) VALUES (%s, %s, %s)", (history_id, subj, grade))
+
+        for c in out:
+            if c["match"] in ["qualified", "close"]:
+                conn.execute(
+                    "INSERT INTO calculation_courses (history_id, course_name, university, cutoff, difference, match_type) VALUES (%s, %s, %s, %s, %s, %s)",
+                    (history_id, c["n"], c["u"], c["c"], c["difference"], c["match"])
+                )
+
+    return {"reference": ref_code, "cluster_points": round(cp, 3), "results": out}
+
+
+# ==========================================
+# ATOMIC CLAIM + PROCESS (Triggers Processing & Ready Emails)
+# ==========================================
+
+def _claim_and_process(tx_id):
+    with connect() as conn:
+        claimed = conn.execute(
+            "UPDATE payments SET status = 'completed', updated_at = now() "
+            "WHERE transaction_id = %s AND status = 'paid' RETURNING id",
+            (tx_id,)
+        ).fetchone()
+
+    if not claimed:
+        return None
+
+    row = payments.get(tx_id)
+    calc_data = row.get("calculation_data")
+    if not calc_data:
+        logger.info(f"Claimed {tx_id} but no calc_data — nothing to process")
+        return None
+
+    with connect() as conn:
+        u = conn.execute("SELECT * FROM users WHERE id = %s", (row["user_id"],)).fetchone()
+
+    try:
+        # 1. Send Processing Email (Trigger 6)
+        send_msg_report_processing(u)
+        
+        # 2. Do the calculation
+        calc_results = process_calculation(u, calc_data["subjects"], calc_data["grades"])
+        add_credit(row["user_id"])
+        
+        # 3. Generate the PDF buffer
+        pdf_buffer = generate_report_pdf(
+            u["name"], u["email"], calc_results["cluster_points"], 
+            calc_results["results"], calc_data["subjects"], 
+            calc_data["grades"], SCHOLARSHIPS
+        )
+        
+        # 4. Send the Report Ready Email with the PDF (Trigger 5)
+        send_msg_report_ready(u, row, calc_results["cluster_points"], pdf_buffer)
+        
+        with connect() as conn:
+            conn.execute("UPDATE payments SET calculation_data = NULL WHERE transaction_id = %s", (tx_id,))
+        logger.info(f"Processed results for {tx_id} and sent report to {u['email']}")
+        return calc_results
+    except Exception as e:
+        with connect() as conn:
+            conn.execute("UPDATE payments SET status = 'paid' WHERE transaction_id = %s", (tx_id,))
+        logger.error(f"Claim+process failed for {tx_id}: {traceback.format_exc()}")
+        return None
+
+
+# ==========================================
+# PDF GENERATION (Academic Report)
+# ==========================================
+
+def generate_report_pdf(user_name, user_email, cluster_points, results, subjects, grades, scholarships):
+    buffer = io.BytesIO()
+    NAVY = HexColor("#172554"); PALE = HexColor("#F4F6FC"); LIGHT_BLUE = HexColor("#EAF3FF")
+    LIGHT_PURPLE = HexColor("#F1ECFB"); INK = HexColor("#1F2937"); MUTED = HexColor("#64748B")
+    BORDER = HexColor("#DCE3EF")
+    GREEN_HDR = HexColor("#15803D"); AMBER_HDR = HexColor("#B45309"); RED_HDR = HexColor("#B91C1C")
+
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(name="Brand", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=17, leading=20, textColor=colors.white))
+    styles.add(ParagraphStyle(name="HeroTitle", parent=styles["Title"], fontName="Helvetica-Bold", fontSize=22, leading=27, alignment=TA_LEFT, textColor=NAVY))
+    styles.add(ParagraphStyle(name="Sub", parent=styles["Normal"], fontName="Helvetica", fontSize=9, leading=13, textColor=MUTED))
+    styles.add(ParagraphStyle(name="Section", parent=styles["Heading2"], fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=NAVY, spaceBefore=6, spaceAfter=4))
+    styles.add(ParagraphStyle(name="BodySmall", parent=styles["BodyText"], fontName="Helvetica", fontSize=8, leading=10.5, textColor=INK))
+    styles.add(ParagraphStyle(name="Tiny", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=6.8, leading=8.5, textColor=MUTED))
+    styles.add(ParagraphStyle(name="CardLabel", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=7, leading=9, textColor=MUTED))
+    styles.add(ParagraphStyle(name="CardValue", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=18, leading=21, textColor=NAVY))
+    styles.add(ParagraphStyle(name="WhiteSmall", parent=styles["Normal"], fontName="Helvetica", fontSize=8, leading=11, textColor=colors.white))
+
+    def P(text, style="BodySmall"):
+        return Paragraph(str(text), styles[style])
+
+    def header_footer(canvas, doc):
+        canvas.saveState(); w, h = A4
+        canvas.setFillColor(NAVY); canvas.rect(0, h - 8*mm, w, 8*mm, stroke=0, fill=1)
+        canvas.setStrokeColor(BORDER); canvas.line(18*mm, 16*mm, w - 18*mm, 16*mm)
+        canvas.setFont("Helvetica", 7); canvas.setFillColor(MUTED)
+        canvas.drawString(18*mm, 10.5*mm, "EduPointAI  |  Your Education. Your Future.")
+        canvas.drawRightString(w - 18*mm, 10.5*mm, f"Page {doc.page}")
+        canvas.restoreState()
+
+    doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm,
+                            topMargin=17*mm, bottomMargin=23*mm)
+
+    qualified = sorted([r for r in results if r["match"] == "qualified"], key=lambda x: -x["c"])
+    close = sorted([r for r in results if r["match"] == "close"], key=lambda x: -x["c"])
+    not_qual = sorted([r for r in results if r["match"] == "not_qualified"], key=lambda x: -x["c"])
+
+    def build_course_table(courses, header_color):
+        header = [
+            P("COURSE", "Tiny"), P("UNIVERSITY", "Tiny"),
+            P("CUTOFF", "Tiny"), P("GAP", "Tiny"),
+            P("DUR", "Tiny"), P("KEY SUBJECTS REQUIRED", "Tiny"),
+        ]
+        data = [header]
+        for c in courses:
+            req, other, _note = get_subject_requirements(c["n"])
+            req_str = ", ".join(req)
+            if other:
+                req_str += " • " + other
+            data.append([
+                P(c["n"], "BodySmall"),
+                P(c["u"], "BodySmall"),
+                P(f"{c['c']:.3f}", "BodySmall"),
+                P(f"{c['difference']:+.2f}", "BodySmall"),
+                P(f"{c['y']}y", "BodySmall"),
+                P(req_str, "BodySmall"),
+            ])
+        t = Table(data, colWidths=[44*mm, 33*mm, 13*mm, 12*mm, 10*mm, 50*mm], repeatRows=1)
+        style = [
+            ("BACKGROUND", (0, 0), (-1, 0), header_color),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("GRID", (0, 0), (-1, -1), 0.3, BORDER),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ]
+        for i in range(1, len(data)):
+            if i % 2 == 0:
+                style.append(("BACKGROUND", (0, i), (-1, i), HexColor("#F8FAFC")))
+        t.setStyle(TableStyle(style))
+        return t
+
+    story = []
+    brand = Table([[P("EduPointAI", "Brand"),
+                    P("COMPREHENSIVE CLUSTER & COURSE REPORT", "WhiteSmall")]],
+                  colWidths=[70*mm, 104*mm], rowHeights=[22*mm])
+    brand.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), NAVY),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 12),
+        ("ALIGN", (1, 0), (1, 0), "RIGHT"),
+    ]))
+    story += [brand, Spacer(1, 7*mm)]
+
+    story += [
+        P("Your cluster points & full course eligibility", "HeroTitle"),
+        P("Every course in our database, grouped by whether your cluster meets, is close to, or is below the cutoff — with the specific subjects each course requires.", "Sub"),
+        Spacer(1, 4*mm),
+    ]
+
+    ref = "EP-2026-" + ''.join(random.choices(string.digits, k=6))
+    student = Table(
+        [[P("STUDENT", "Tiny"), P("EMAIL", "Tiny"), P("REPORT REFERENCE", "Tiny")],
+         [P(user_name, "BodySmall"), P(user_email, "BodySmall"), P(ref, "BodySmall")]],
+        colWidths=[60*mm, 60*mm, 54*mm],
+    )
+    student.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), PALE),
+        ("BOX", (0, 0), (-1, -1), 0.7, BORDER),
+        ("INNERGRID", (0, 0), (-1, -1), 0.5, BORDER),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+    ]))
+    story += [student, Spacer(1, 4*mm)]
+
+    cards = Table(
+        [[P("CLUSTER POINTS", "CardLabel"), P("QUALIFIED", "CardLabel"),
+          P("CLOSE (±2)", "CardLabel"), P("NOT YET", "CardLabel")],
+         [P(f"{cluster_points}", "CardValue"), P(str(len(qualified)), "CardValue"),
+          P(str(len(close)), "CardValue"), P(str(len(not_qual)), "CardValue")]],
+        colWidths=[43.5*mm]*4,
+    )
+    cards.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, -1), LIGHT_BLUE),
+        ("BACKGROUND", (1, 0), (1, -1), HexColor("#E8F8EF")),
+        ("BACKGROUND", (2, 0), (2, -1), HexColor("#FEF6E0")),
+        ("BACKGROUND", (3, 0), (3, -1), HexColor("#FDEDED")),
+        ("BOX", (0, 0), (-1, -1), 0.6, BORDER),
+        ("INNERGRID", (0, 0), (-1, -1), 1, colors.white),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 8),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+    ]))
+    story += [cards, Spacer(1, 4*mm)]
+
+    story += [P("01  Your KCSE Subject Breakdown", "Section")]
+    grades_data = [[P("SUBJECT", "Tiny"), P("GRADE", "Tiny"), P("POINTS", "Tiny")]]
+    for i in range(7):
+        subj = subjects.get(str(i), f"Subject {i+1}")
+        grade = grades.get(str(i), "-")
+        pts = W.get(grade.upper(), 0) if grade else 0
+        grades_data.append([P(subj, "BodySmall"), P(grade, "BodySmall"), P(str(pts), "BodySmall")])
+    gt = Table(grades_data, colWidths=[110*mm, 30*mm, 30*mm])
+    gt.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), PALE),
+        ("GRID", (0, 0), (-1, -1), 0.45, BORDER),
+        ("LEFTPADDING", (0, 0), (-1, -1), 7),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+    ]))
+    total_pts = sum(W.get((grades.get(str(i)) or "").upper(), 0) for i in range(7))
+    story += [gt, Spacer(1, 2*mm),
+              P(f"<i>Formula:</i> (sum of best 7 subject points ÷ {BEST:.0f}) × {MAX:.0f} "
+                f"= ({total_pts} ÷ {BEST:.0f}) × {MAX:.0f} = <b>{cluster_points}</b>", "Sub")]
+
+    story.append(PageBreak())
+    story += [P("02  Top 10 Recommended Courses", "Section"),
+              P(f"These are the highest-cutoff courses you currently qualify for. Your cluster ({cluster_points}) meets or exceeds their cutoffs — great choices to prioritise in KUCCPS.", "Sub"),
+              Spacer(1, 3*mm)]
+    if qualified:
+        story.append(build_course_table(qualified[:10], GREEN_HDR))
+    else:
+        story.append(P("You do not yet meet the cutoff for any course in our database. See the Close (±2) and Not Yet Qualified sections below — they show the shortest paths forward.", "BodySmall"))
+
+    if qualified:
+        story.append(PageBreak())
+        story += [P(f"03  All Courses You Qualify For ({len(qualified)})", "Section"),
+                  P("Your cluster meets or exceeds every cutoff listed below. These are safe / competitive choices.", "Sub"),
+                  Spacer(1, 3*mm),
+                  build_course_table(qualified, GREEN_HDR)]
+
+    if close:
+        story.append(PageBreak())
+        story += [P(f"04  Close Matches — Within 2.0 Points ({len(close)})", "Section"),
+                  P("You are just below the cutoff. These may become reachable through a grade revision, diploma route, or inter-institution transfer later.", "Sub"),
+                  Spacer(1, 3*mm),
+                  build_course_table(close, AMBER_HDR)]
+
+    if not_qual:
+        story.append(PageBreak())
+        story += [P(f"05  Not Yet Qualified ({len(not_qual)})", "Section"),
+                  P("Cutoff is more than 2.0 points above your cluster. Use these as a roadmap for upgrading grades, retaking, or entering via a diploma pathway.", "Sub"),
+                  Spacer(1, 3*mm),
+                  build_course_table(not_qual, RED_HDR)]
+
+    story.append(PageBreak())
+    story += [P("06  Scholarship Opportunities", "Section")]
+    sch_data = [[P("SCHOLARSHIP", "Tiny"), P("AMOUNT", "Tiny"), P("LINK", "Tiny")]]
+    for s in scholarships[:8]:
+        sch_data.append([P(s["name"], "BodySmall"), P(s["amount"], "BodySmall"), P(s["link"], "BodySmall")])
+    st = Table(sch_data, colWidths=[65*mm, 45*mm, 64*mm])
+    st.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), LIGHT_PURPLE),
+        ("GRID", (0, 0), (-1, -1), 0.45, BORDER),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story += [st, Spacer(1, 5*mm),
+              P("<i>Note:</i> Cutoff points change every year based on competition. Always verify subject requirements and cluster weighting on the official KUCCPS portal before submitting your application.", "Sub")]
+
+    doc.build(story, onFirstPage=header_footer, onLaterPages=header_footer)
+    buffer.seek(0)
+    return buffer
+
+
+# ==========================================
+# REMINDER BATCH (24h, 48h, 72h Logic)
+# ==========================================
+
+def send_pending_reminders():
+    sent = 0
+    with connect() as conn:
+        rows = conn.execute("""
+            SELECT p.*, u.name AS user_name, u.email AS user_email,
+                   EXTRACT(EPOCH FROM (now() - p.created_at))/3600 AS hours_passed
+            FROM payments p
+            JOIN users u ON u.id = p.user_id
+            WHERE p.status = 'pending'
+              AND p.redirect_url IS NOT NULL
+              AND p.created_at < now() - INTERVAL '23 hours'
+        """).fetchall()
+
+    for row in rows:
+        hours = int(row['hours_passed'])
+        reminders_sent = row.get('reminder_count') or 0
+        
+        should_send = False
+        if hours >= 24 and reminders_sent == 0: should_send = True
+        elif hours >= 48 and reminders_sent == 1: should_send = True
+        elif hours >= 72 and reminders_sent == 2: should_send = True
+
+        if should_send:
+            user = {"name": row["user_name"], "email": row["user_email"]}
+            threading.Thread(
+                target=send_msg_payment_reminder,
+                args=(user, row, hours),
+                daemon=True
+            ).start()
+            
+            with connect() as conn:
+                conn.execute(
+                    "UPDATE payments SET last_reminder_at = now(), reminder_count = COALESCE(reminder_count, 0) + 1 WHERE transaction_id = %s",
+                    (row["transaction_id"],)
+                )
+            sent += 1
+
+    logger.info(f"Reminder batch complete — {sent} sent")
+    return sent
+
+
+# ==========================================
+# ROUTES
+# ==========================================
+
+@app.get("/health")
+def health(): return jsonify(ok=True, service="edupoint-api", price_per_calculation=100)
+
+@app.post("/api/auth/google")
+def google_login():
+    d = request.get_json(silent=True) or {}
+    token = d.get("credential")
+    if not token: return jsonify(ok=False, error="No Google credential provided."), 400
+    try:
+        client_id = os.getenv("GOOGLE_CLIENT_ID")
+        if not client_id: raise ValueError("GOOGLE_CLIENT_ID missing in Render Environment.")
+        idinfo = id_token.verify_oauth2_token(token, google_requests.Request(), client_id)
+        email = idinfo["email"].strip().lower(); name = idinfo.get("name", "Google User")
+        with connect() as conn:
+            u = conn.execute("SELECT * FROM users WHERE email=%s", (email,)).fetchone()
+            if not u:
+                u = conn.execute(
+                    "INSERT INTO users(name, email, phone, password_hash, role, credits) "
+                    "VALUES(%s, %s, %s, %s, 'student', 0) RETURNING *",
+                    (name, email, "0700000000", "GOOGLE_AUTH")
+                ).fetchone()
+        session_token = create_session(u["id"])
+        return jsonify(ok=True, token=session_token, user=public_user(u), redirect="/")
+    except Exception as e:
+        logger.error(f"Google login failed: {traceback.format_exc()}")
+        return jsonify(ok=False, error=f"Login failed: {str(e)}"), 500
+
+@app.post("/api/logout")
+@login_required
+def logout():
+    destroy_session(bearer_token())
+    return jsonify(ok=True)
+
+@app.get("/api/me")
+@login_required
+def me():
+    u = current_user()
+    return jsonify(ok=True, user=public_user(u), calculations_completed=int(u.get("credits", 0) or 0), price_per_calculation=100)
+
+
+@app.post("/api/payment/initiate")
+@login_required
+def initiate_payment():
+    u = current_user()
+    d = request.get_json(silent=True) or {}
+    provider = (d.get("provider") or "").strip().lower()
+    phone = normalize_phone(d.get("phone") or u["phone"])
+    plan = (d.get("plan") or "standard").strip().lower()
+
+    subjects = d.get("subjects"); grades = d.get("grades")
+    calc_data = {"subjects": subjects, "grades": grades} if subjects and grades else None
+
+    if plan not in PAYMENT_PLANS: return jsonify(ok=False, error="Invalid plan."), 400
+    if not validate_provider(provider): return jsonify(ok=False, error="Unsupported provider."), 400
+    if not phone: return jsonify(ok=False, error="Invalid phone number."), 400
+    if not calc_data: return jsonify(ok=False, error="Subjects and grades are required."), 400
+
+    # ==========================================
+    # FREE ACCESS (emails listed in the FREE_EMAILS env var)
+    # ==========================================
+    free_emails = {e.strip().lower() for e in os.getenv("FREE_EMAILS", "").split(",") if e.strip()}
+    if (u.get("email") or "").lower() in free_emails:
+        tx = "EDU-" + uuid.uuid4().hex[:16].upper()
+        payments.create_pending(
+            transaction_id=tx, user_id=u["id"], phone=phone,
+            network=provider, amount=0, plan=plan,
+            calculation_data=calc_data
+        )
+        payments.update(tx, status="paid", message="Free access")
+        _claim_and_process(tx)
+        home = f"{os.getenv('FRONTEND_URL', '').rstrip('/')}/"
+        return jsonify(ok=True, transaction_id=tx, redirect_url=home, free=True)
+
+    # ==========================================
+    # IDEMPOTENCY CHECKS (Prevent Double Charging)
+    # ==========================================
+    with connect() as conn:
+        recent_paid = conn.execute("""
+            SELECT transaction_id FROM payments 
+            WHERE user_id = %s AND status IN ('paid', 'completed') 
+            AND created_at > now() - INTERVAL '30 minutes'
+            ORDER BY created_at DESC LIMIT 1
+        """, (u["id"],)).fetchone()
+        
+        if recent_paid:
+            return jsonify(ok=False, error="You recently paid for a calculation. Please wait 30 minutes before trying again, or contact support."), 429
+
+        existing_pending = conn.execute("""
+            SELECT * FROM payments 
+            WHERE user_id = %s AND status = 'pending' AND created_at > now() - INTERVAL '1 hour'
+            ORDER BY created_at DESC LIMIT 1
+        """, (u["id"],)).fetchone()
+        
+        if existing_pending:
+            ed = existing_pending.get("calculation_data")
+            if isinstance(ed, str):
+                try: ed = json.loads(ed)
+                except: ed = {}
+            
+            if ed.get("subjects") == subjects and ed.get("grades") == grades:
+                pending_payment = payments.get(existing_pending["transaction_id"])
+                threading.Thread(target=send_msg_invoice_generated, args=(u, pending_payment), daemon=True).start()
+                return jsonify(ok=True, transaction_id=existing_pending["transaction_id"], redirect_url=existing_pending["redirect_url"], note="Resumed existing payment session.")
+
+    amount = PAYMENT_PLANS[plan]["amount"]
+    tx = "EDU-" + uuid.uuid4().hex[:16].upper()
+    callback_url = f"{os.getenv('FRONTEND_URL', '').rstrip('/')}/"
+
+    try:
+        payments.create_pending(
+            transaction_id=tx, user_id=u["id"], phone=phone,
+            network=provider, amount=amount, plan=plan,
+            calculation_data=calc_data
+        )
+
+        r = payments.initiate(
+            provider=provider, phone=phone, amount=amount,
+            transaction_id=tx, plan=plan, user=u, callback_url=callback_url
+        )
+
+        payments.update(
+            tx,
+            status=r.get("status"),
+            provider_reference=r.get("provider_reference"),
+            message=r.get("message"),
+            redirect_url=r.get("redirect_url")
+        )
+
+        pending_payment = payments.get(tx)
+        
+        # Trigger 1: Invoice Generated
+        threading.Thread(
+            target=send_msg_invoice_generated,
+            args=(u, pending_payment),
+            daemon=True
+        ).start()
+
+        with connect() as conn:
+            conn.execute(
+                "UPDATE payments SET invoice_sent_at = now() WHERE transaction_id = %s",
+                (tx,)
+            )
+
+        return jsonify(ok=True, transaction_id=tx, redirect_url=r.get("redirect_url"))
+
+    except Exception as e:
+        logger.error(f"Pesapal initiation failed: {traceback.format_exc()}")
+        payments.update(tx, status="failed", message=str(e))
+        return jsonify(ok=False, error=f"Error: {str(e)}"), 502
+
+
+@app.route("/api/payment/webhook/pesapal", methods=["GET", "POST"])
+def pesapal_webhook():
+    try:
+        body = request.get_json(silent=True) or {}
+        tracking_id = (
+            request.args.get("OrderTrackingId")
+            or request.args.get("orderTrackingId")
+            or body.get("OrderTrackingId")
+            or body.get("orderTrackingId")
+        )
+        if not tracking_id:
+            logger.warning("Pesapal IPN missing OrderTrackingId")
+            return jsonify(ok=False, error="Missing OrderTrackingId"), 400
+
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM payments WHERE provider_reference = %s",
+                (tracking_id,)
+            ).fetchone()
+
+        if not row:
+            logger.warning(f"Pesapal IPN: unknown tracking_id {tracking_id}")
+            return jsonify(ok=True, note="unknown")
+
+        from services.pesapal import PesapalClient
+        try:
+            st = PesapalClient().transaction_status(tracking_id)
+        except Exception:
+            logger.error(f"Pesapal status check failed in webhook: {traceback.format_exc()}")
+            return jsonify(ok=False), 500
+
+        status_code = st.get("status_code", -1)
+        new_status = {1: "paid", 2: "failed", 3: "reversed", 0: "invalid"}.get(status_code, "pending")
+
+        payments.update(
+            row["transaction_id"],
+            status=new_status,
+            message=st.get("status") or ""
+        )
+
+        if new_status == "paid":
+            with connect() as conn:
+                u = conn.execute("SELECT * FROM users WHERE id = %s", (row["user_id"],)).fetchone()
+            
+            send_msg_payment_successful(u, row)
+            _claim_and_process(row["transaction_id"])
+            
+        elif new_status in ("failed", "reversed"):
+            with connect() as conn:
+                u = conn.execute("SELECT * FROM users WHERE id = %s", (row["user_id"],)).fetchone()
+            if u:
+                threading.Thread(
+                    target=send_msg_payment_failed,
+                    args=(u, row),
+                    daemon=True
+                ).start()
+
+        return jsonify(ok=True, status=new_status)
+
+    except Exception:
+        logger.error(f"Webhook error: {traceback.format_exc()}")
+        return jsonify(ok=False), 500
+
+
+@app.get("/api/payment/status/<transaction_id>")
+@login_required
+def payment_status(transaction_id):
+    u = current_user()
+    row = payments.get(transaction_id)
+    if not row or (row.get("user_id") and row["user_id"] != u["id"] and u["role"] != "admin"):
+        return jsonify(ok=False, error="Transaction not found."), 404
+
+    if row["status"] == "pending":
+        try:
+            rr = payments.check_status(row)
+            if rr:
+                payments.update(transaction_id, status=rr["status"], message=rr.get("message"))
+                row = payments.get(transaction_id)
+        except Exception:
+            logger.exception("Status check failed")
+
+    calc_results = None
+    if row["status"] == "paid":
+        _claim_and_process(transaction_id)
+        row = payments.get(transaction_id)
+
+    if row["status"] == "completed" and row.get("results_json"):
+        calc_results = row["results_json"]
+
+    return jsonify(ok=True, payment=row, calculation_results=calc_results)
+
+
+@app.get("/api/cron/send-reminders")
+def trigger_reminders():
+    secret = request.args.get("secret")
+    expected = os.getenv("CRON_SECRET", "edupoint_secret_123")
+    if secret != expected:
+        return "Unauthorized", 401
+
+    with connect() as conn:
+        stuck = conn.execute("""
+            SELECT transaction_id FROM payments 
+            WHERE status = 'paid' AND updated_at < now() - INTERVAL '5 minutes'
+            LIMIT 20
+        """).fetchall()
+    for s in stuck:
+        _claim_and_process(s["transaction_id"])
+
+    sent = send_pending_reminders()
+    return jsonify(ok=True, reminders_sent=sent, stuck_retried=len(stuck)), 200
+
+
+@app.get("/api/history")
+@login_required
+def get_history():
+    u = current_user()
+    with connect() as conn:
+        rows = conn.execute("""
+            SELECT h.*,
+                   (SELECT COUNT(*) FROM calculation_courses
+                    WHERE history_id = h.id AND match_type = 'qualified') AS qual_count
+            FROM calculation_history h
+            WHERE h.user_id = %s
+            ORDER BY h.created_at DESC
+        """, (u["id"],)).fetchall()
+    for r in rows:
+        r["created_at"] = r["created_at"].isoformat()
+        r["cluster_points"] = float(r["cluster_points"])
+    return jsonify(ok=True, history=rows)
+
+@app.get("/api/scholarships")
+@login_required
+def scholarships(): return jsonify(SCHOLARSHIPS)
+
+@app.post("/api/chat")
+@login_required
+def chat():
+    d = request.get_json(silent=True) or {}
+    question = str(d.get("question", "")).lower().strip()
+    if not question:
+        return jsonify(answer="Ask me about any career, course, or subject requirement!")
+
+    stop_words = {"what", "is", "a", "an", "the", "can", "i", "do", "with", "to", "for", "in", "of", "and", "how", "which", "are", "my", "me"}
+    words = [w for w in re.findall(r'\b\w+\b', question) if w not in stop_words]
+
+    best_match = None
+    highest_score = 0
+    for qa in CHATBOT_QA:
+        score = 0
+        for kw in qa["keywords"]:
+            kw_words = kw.lower().split()
+            if kw in question:
+                score += 10
+            else:
+                for kw_word in kw_words:
+                    if kw_word in words:
+                        score += 2
+        if score > highest_score:
+            highest_score = score
+            best_match = qa
+
+    if best_match and highest_score >= 2:
+        return jsonify(answer=best_match["answer"])
+    return jsonify(answer="I am still expanding my career database. Try asking about specific careers (e.g., 'Software Engineer', 'Nursing'), subject requirements, or KCSE grades.")
+
+@app.get("/api/admin/users")
+@admin_required
+def admin_users():
+    with connect() as conn:
+        rows = conn.execute("SELECT id,name,email,phone,role,active,credits FROM users ORDER BY id DESC").fetchall()
+    return jsonify(ok=True, users=[dict(r) for r in rows])
+
+@app.post("/api/admin/access/<int:user_id>")
+@admin_required
+def admin_access(user_id):
+    d = request.get_json(silent=True) or {}
+    credits_to_add = int(d.get("credits", 1))
+    if credits_to_add > 0:
+        with connect() as conn:
+            conn.execute("UPDATE users SET credits = credits + %s WHERE id=%s", (credits_to_add, user_id))
+    return jsonify(ok=True, added=credits_to_add)
+
+@app.post("/api/admin/trigger-daily-report")
+@admin_required
+def admin_trigger_daily_report():
+    try:
+        logger.info("Manual Admin Trigger: Generating daily report...")
+        success = generate_and_send_reports()
+        if success:
+            return jsonify(ok=True, message="Report generated and sent successfully.")
+        return jsonify(ok=False, error="Failed to generate report. Check server logs."), 500
+    except Exception as e:
+        logger.error(f"Admin trigger failed: {traceback.format_exc()}")
+        return jsonify(ok=False, error=str(e)), 500
+
+
+# ==========================================
+# GLOBAL ERROR HANDLERS
+# ==========================================
+@app.errorhandler(404)
+def not_found_error(error):
+    return jsonify(ok=False, error="The requested resource was not found."), 404
+
+@app.errorhandler(405)
+def method_not_allowed_error(error):
+    return jsonify(ok=False, error="Method not allowed."), 405
+
+@app.errorhandler(500)
+def internal_error(error):
+    logger.error(f"Internal Server Error: {traceback.format_exc()}")
+    return jsonify(ok=False, error="A system error occurred. Please try again later."), 500
+
+@app.errorhandler(Exception)
+def handle_exception(e):
+    if isinstance(e, HTTPException):
+        return jsonify(ok=False, error=e.description), e.code
+    logger.error(f"Unhandled Exception: {traceback.format_exc()}")
+    return jsonify(ok=False, error="An unexpected error occurred. Please contact support."), 500
+
+@app.get("/api/admin/dashboard-v2")
+@admin_required
+def admin_dashboard_v2():
+    try:
+        with connect() as conn:
+            # 1. Main Stats
+            total_students = conn.execute("SELECT COUNT(*) as c FROM users WHERE role='student'").fetchone()["c"]
+            total_revenue = conn.execute("SELECT COALESCE(SUM(amount),0) as s FROM payments WHERE status IN ('paid', 'completed')").fetchone()["s"]
+            pending_payments = conn.execute("SELECT COUNT(*) as c FROM payments WHERE status IN ('pending', 'invalid')").fetchone()["c"]
+            successful_payments = conn.execute("SELECT COUNT(*) as c FROM payments WHERE status IN ('paid', 'completed')").fetchone()["c"]
+            failed_payments = conn.execute("SELECT COUNT(*) as c FROM payments WHERE status IN ('failed', 'reversed')").fetchone()["c"]
+            
+            # 2. Recent Transactions (Last 5)
+            recent_tx = conn.execute("""
+                SELECT p.transaction_id, p.amount, p.status, p.created_at, u.name as student_name
+                FROM payments p JOIN users u ON u.id = p.user_id
+                ORDER BY p.created_at DESC LIMIT 5
+            """).fetchall()
+
+            # 3. Chart Data (Last 7 Days)
+            from datetime import datetime, timedelta
+            labels = []
+            revenue_data = []
+            student_data = []
+            
+            for i in range(6, -1, -1):
+                day = datetime.now() - timedelta(days=i)
+                day_str = day.strftime("%d %b")
+                labels.append(day_str)
+                
+                rev = conn.execute("""
+                    SELECT COALESCE(SUM(amount),0) as s FROM payments 
+                    WHERE status IN ('paid', 'completed') AND DATE(created_at) = DATE(%s)
+                """, (day,)).fetchone()["s"]
+                revenue_data.append(float(rev))
+                
+                stu = conn.execute("""
+                    SELECT COUNT(*) as c FROM users 
+                    WHERE role='student' AND DATE(created_at) = DATE(%s)
+                """, (day,)).fetchone()["c"]
+                student_data.append(int(stu))
+
+        return jsonify(ok=True, data={
+            "stats": {
+                "students": total_students,
+                "revenue": float(total_revenue),
+                "pending": pending_payments,
+                "successful": successful_payments,
+                "failed": failed_payments
+            },
+            "recent_transactions": [dict(r) for r in recent_tx],
+            "charts": {
+                "labels": labels,
+                "revenue": revenue_data,
+                "students": student_data
+            }
+        })
+    except Exception as e:
+        logger.error(f"Dashboard V2 error: {traceback.format_exc()}")
+        return jsonify(ok=False, error=str(e)), 500
+
+@app.get("/api/admin/students")
+@admin_required
+def admin_students():
+    with connect() as conn:
+        rows = conn.execute("""
+            SELECT id, name, email, phone, credits, created_at, role 
+            FROM users WHERE role='student' ORDER BY created_at DESC
+        """).fetchall()
+    return jsonify(ok=True, students=[dict(r) for r in rows])
+@app.get("/api/admin/payments")
+@admin_required
+def admin_payments():
+    with connect() as conn:
+        rows = conn.execute("""
+            SELECT
+                p.id,
+                p.transaction_id,
+                p.user_id,
+                p.amount,
+                p.status,
+                p.created_at,
+                p.invoice_sent_at,
+                p.last_reminder_at,
+                p.reminder_count,
+                u.name AS student_name,
+                u.email AS student_email
+            FROM payments p
+            JOIN users u ON u.id = p.user_id
+            ORDER BY p.created_at DESC
+            LIMIT 100
+        """).fetchall()
+
+    return jsonify(
+        ok=True,
+        payments=[dict(row) for row in rows]
+    )
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")))
