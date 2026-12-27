@@ -21,7 +21,7 @@ services:
       - key: PAYMENTS_PROVIDERS
         value: pesapal
       - key: PESAPAL_ENV
-        value: sandbox               
+        value: production               
       - key: PESAPAL_CONSUMER_KEY
         sync: false
       - key: PESAPAL_CONSUMER_SECRET
